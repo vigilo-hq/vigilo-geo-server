@@ -135,9 +135,9 @@ def create_app(
         }
 
     @app_instance.get("/api/cameras")
-    async def list_public_cameras():
-        """Returns all currently active, public-approved cameras across connected stations."""
-        cameras = await store.list_public_cameras()
+    async def list_cameras():
+        """Returns all cameras registered across active on-premise Edge nodes."""
+        cameras = await store.list_all_cameras()
         for cam in cameras:
             cam["playback"] = _build_playback_urls(cam["edge_node_id"], cam["cam_id"])
         return {"count": len(cameras), "cameras": cameras}

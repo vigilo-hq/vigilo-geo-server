@@ -460,6 +460,14 @@ class GeoRegistryStore:
                 if rec.is_eligible_for_public()
             ]
 
+    async def list_all_cameras(self) -> List[Dict[str, Any]]:
+        async with self._lock:
+            return [
+                rec.to_public_dict()
+                for rec in self._cameras.values()
+                if rec.edge_online
+            ]
+
     async def get_stats(self) -> Dict[str, Any]:
         async with self._lock:
             total = len(self._cameras)
