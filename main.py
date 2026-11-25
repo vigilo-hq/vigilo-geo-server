@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 import json
 from typing import Any, Dict, Optional
 
-from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import uvicorn
@@ -94,7 +94,7 @@ def create_app(
             "hls_url": f"{MEDIAMTX_HLS_BASE_URL}/{stream_path}/index.m3u8",
         }
 
-    @app_instance.get("/")
+    @app_instance.api_route("/", methods=["GET", "HEAD"])
     async def root():
         """Root status and API sitemap for Vigilo Cloud Geo Server."""
         stats = await store.get_stats()
@@ -116,7 +116,11 @@ def create_app(
             **stats,
         }
 
-    @app_instance.get("/health")
+    @app_instance.get("/favicon.ico", include_in_schema=False)
+    async def favicon():
+        return Response(status_code=204)
+
+    @app_instance.api_route("/health", methods=["GET", "HEAD"])
     async def healthcheck():
         stats = await store.get_stats()
         nodes = await conn_manager.connected_nodes()
