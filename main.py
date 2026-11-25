@@ -1,12 +1,13 @@
 import argparse
 import asyncio
+import base64
 from contextlib import asynccontextmanager
 import json
 from typing import Any, Dict, Optional
 
-from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect, Response
+from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect, Response, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 import uvicorn
 
 from config import (
@@ -89,6 +90,8 @@ def create_app(
         stream_path = f"{edge_node_id}/{cam_id}"
         return {
             "stream_path": stream_path,
+            "stream_url": f"/api/cameras/{cam_id}/stream",
+            "mjpeg_url": f"/api/cameras/{cam_id}/stream",
             "webrtc_whep_url": f"{MEDIAMTX_WEBRTC_BASE_URL}/{stream_path}/whep",
             "webrtc_player_url": f"{MEDIAMTX_WEBRTC_BASE_URL}/{stream_path}",
             "hls_url": f"{MEDIAMTX_HLS_BASE_URL}/{stream_path}/index.m3u8",
@@ -209,6 +212,40 @@ def create_app(
             )
         return {"status": "ok", "cam_id": rec.cam_id, "edge_node_id": rec.edge_node_id}
 
+    @app_instance.get("/api/cameras/{cam_id}/stream")
+    async def get_camera_stream(cam_id: str, request: Request):
+        """
+        Relays live annotated MJPEG frames pushed from on-premise Edge Server
+        over the reverse WebSocket tunnel. Zero inbound port opening or tunnels required.
+        """
+        rec = await store.find_camera_by_id(cam_id)
+        if rec is not None:
+            should_emit_start = await store.mark_stream_requested(rec.edge_node_id, rec.cam_id)
+            if should_emit_start:
+                await conn_manager.send_command(rec.edge_node_id, "start_stream", rec.cam_id)
+
+        async def frame_generator():
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    frame_bytes = await store.get_camera_frame(cam_id)
+                    if frame_bytes is None:
+                        await asyncio.sleep(0.06)
+                        continue
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n"
+                    )
+                    await asyncio.sleep(0.04)
+            except (asyncio.CancelledError, GeneratorExit):
+                pass
+
+        return StreamingResponse(
+            frame_generator(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+        )
+
     @app_instance.websocket("/ws/edge")
     async def edge_websocket_endpoint(websocket: WebSocket):
         """
@@ -265,6 +302,16 @@ def create_app(
                     cam_id = str(msg.get("cam_id") or "").strip()
                     if cam_id:
                         await store.remove_camera(edge_node_id, cam_id)
+
+                elif msg_type == "video_frame":
+                    cam_id = str(msg.get("cam_id") or "").strip()
+                    frame_b64 = msg.get("frame_base64")
+                    if cam_id and frame_b64:
+                        try:
+                            frame_data = base64.b64decode(frame_b64)
+                            await store.set_camera_frame(cam_id, frame_data)
+                        except Exception:
+                            pass
 
         except WebSocketDisconnect:
             pass

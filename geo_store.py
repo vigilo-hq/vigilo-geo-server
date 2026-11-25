@@ -116,6 +116,7 @@ class GeoRegistryStore:
         self.hysteresis_meters = float(hysteresis_meters)
         self._lock = asyncio.Lock()
         self._cameras: Dict[str, CameraRecord] = {}
+        self._frames: Dict[str, Tuple[bytes, float]] = {}
         self._redis: Any = None
         self._redis_connected: bool = False
 
@@ -426,6 +427,30 @@ class GeoRegistryStore:
             if rec is not None:
                 rec.stream_requested = False
                 rec.is_streaming_to_cloud = False
+
+    async def set_camera_frame(self, cam_id: str, frame_bytes: bytes):
+        """Stores the latest annotated JPEG frame received from edge via reverse WebSocket."""
+        async with self._lock:
+            self._frames[cam_id] = (frame_bytes, time.monotonic())
+
+    async def get_camera_frame(self, cam_id: str, max_age_seconds: float = 6.0) -> Optional[bytes]:
+        """Returns the latest annotated JPEG frame if fresh within max_age_seconds."""
+        async with self._lock:
+            val = self._frames.get(cam_id)
+            if not val:
+                return None
+            frame_bytes, ts = val
+            if (time.monotonic() - ts) > max_age_seconds:
+                return None
+            return frame_bytes
+
+    async def find_camera_by_id(self, cam_id: str) -> Optional[CameraRecord]:
+        """Finds a registered camera record by camera ID."""
+        async with self._lock:
+            for rec in self._cameras.values():
+                if rec.cam_id == cam_id or rec.store_key == cam_id:
+                    return rec
+            return None
 
     async def list_public_cameras(self) -> List[Dict[str, Any]]:
         async with self._lock:

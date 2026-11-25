@@ -203,6 +203,46 @@ class GeoServerTestCase(unittest.TestCase):
                 reap_cmd = ws.receive_json()
                 self.assertEqual(reap_cmd, {"action": "stop_stream", "cam_id": "cam-reap"})
 
+    def test_reverse_websocket_video_frame_relay_stream(self):
+        import base64
+        with TestClient(self.app) as client:
+            with client.websocket_connect(
+                "/ws/edge",
+                headers={"Authorization": "Bearer vigilo-dev-edge-key"},
+            ) as ws:
+                ws.send_json({
+                    "type": "register_node",
+                    "edge_node_id": "sealdah-hub-01",
+                    "station_name": "Sealdah Hub",
+                    "cameras": [
+                        {
+                            "cam_id": "cam-stream",
+                            "name": "Platform Stream",
+                            "zone": "Platform 1",
+                            "lat": 22.5675,
+                            "lon": 88.3705,
+                            "is_public": True,
+                            "active": True,
+                        }
+                    ],
+                })
+                ws.receive_json()
+
+                dummy_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIFdummy"
+                ws.send_json({
+                    "type": "video_frame",
+                    "edge_node_id": "sealdah-hub-01",
+                    "cam_id": "cam-stream",
+                    "frame_base64": base64.b64encode(dummy_jpeg).decode("ascii"),
+                })
+
+                with client.stream("GET", "/api/cameras/cam-stream/stream") as resp:
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertIn("multipart/x-mixed-replace", resp.headers.get("content-type", ""))
+                    for chunk in resp.iter_bytes():
+                        self.assertIn(b"--frame", chunk)
+                        break
+
 
 if __name__ == "__main__":
     unittest.main()
