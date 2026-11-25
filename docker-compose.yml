@@ -1,0 +1,40 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: vigilo-geo-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+
+  mediamtx:
+    image: bluenviron/mediamtx:latest
+    container_name: vigilo-geo-mediamtx
+    restart: unless-stopped
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro
+    ports:
+      - "8554:8554"
+      - "8888:8888"
+      - "8889:8889"
+      - "8189:8189/udp"
+
+  vigilo-geo-server:
+    build: .
+    container_name: vigilo-geo-server
+    restart: unless-stopped
+    depends_on:
+      - redis
+      - mediamtx
+    ports:
+      - "8001:8001"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8001
+      - EDGE_API_KEY=${EDGE_API_KEY:-vigilo-dev-edge-key}
+      - REDIS_URL=redis://redis:6379/0
+      - MEDIAMTX_WEBRTC_BASE_URL=${MEDIAMTX_WEBRTC_BASE_URL:-http://localhost:8889}
+      - MEDIAMTX_HLS_BASE_URL=${MEDIAMTX_HLS_BASE_URL:-http://localhost:8888}
+      - MEDIAMTX_RTSP_BASE_URL=${MEDIAMTX_RTSP_BASE_URL:-rtsp://localhost:8554}
+      - GEO_HYSTERESIS_METERS=15.0
+      - STREAM_IDLE_TIMEOUT_SECONDS=30.0
+      - REAPER_INTERVAL_SECONDS=5.0

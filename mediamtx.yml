@@ -1,0 +1,23 @@
+logLevel: info
+logDestinations: [stdout]
+
+# RTSP ingest from on-premise Edge Server FFmpeg pushers
+rtsp: yes
+rtspAddress: :8554
+rtspTransports: [tcp]
+
+# Low-Latency HLS playback for Next.js frontend
+hls: yes
+hlsAddress: :8888
+hlsVariant: lowLatency
+hlsAllowOrigin: '*'
+
+# WebRTC / WHEP playback for Next.js frontend
+webrtc: yes
+webrtcAddress: :8889
+webrtcAllowOrigin: '*'
+webrtcLocalUDPAddress: :8189
+
+paths:
+  all_others:
+    source: publisher
