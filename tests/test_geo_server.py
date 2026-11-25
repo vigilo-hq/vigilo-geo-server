@@ -23,6 +23,18 @@ class GeoServerTestCase(unittest.TestCase):
             reaper_interval_seconds=0.1,
         )
 
+    def test_root_and_health_endpoints(self):
+        with TestClient(self.app) as client:
+            res = client.get("/")
+            self.assertEqual(res.status_code, 200)
+            data = res.json()
+            self.assertEqual(data.get("service"), "Vigilo Cloud Geo Server")
+            self.assertIn("endpoints", data)
+
+            res = client.get("/health")
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json().get("status"), "healthy")
+
     def test_ws_auth_rejected_for_invalid_token(self):
         with TestClient(self.app) as client:
             with self.assertRaises(Exception):

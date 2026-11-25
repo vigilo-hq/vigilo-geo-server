@@ -94,6 +94,28 @@ def create_app(
             "hls_url": f"{MEDIAMTX_HLS_BASE_URL}/{stream_path}/index.m3u8",
         }
 
+    @app_instance.get("/")
+    async def root():
+        """Root status and API sitemap for Vigilo Cloud Geo Server."""
+        stats = await store.get_stats()
+        nodes = await conn_manager.connected_nodes()
+        return {
+            "service": "Vigilo Cloud Geo Server",
+            "version": "1.0.0",
+            "status": "OPERATIONAL",
+            "connected_edge_nodes": len(nodes),
+            "edge_nodes": nodes,
+            "endpoints": {
+                "health": "/health",
+                "cameras": "/api/cameras",
+                "nearest_camera": "/api/nearest-camera?lat={lat}&lon={lon}",
+                "swagger_docs": "/docs",
+                "redoc": "/redoc",
+                "edge_websocket": "/ws/edge",
+            },
+            **stats,
+        }
+
     @app_instance.get("/health")
     async def healthcheck():
         stats = await store.get_stats()
