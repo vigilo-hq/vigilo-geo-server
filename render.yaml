@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: vigilo-geo-server
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.0
+      - key: HOST
+        value: 0.0.0.0
+      - key: EDGE_API_KEY
+        value: vigilo-dev-edge-key
+      - key: CORS_ORIGINS
+        value: "*"
+      - key: GEO_HYSTERESIS_METERS
+        value: "15.0"
+      - key: STREAM_IDLE_TIMEOUT_SECONDS
+        value: "30.0"
+      - key: REAPER_INTERVAL_SECONDS
+        value: "5.0"
+      - key: REDIS_URL
+        value: ""
+      - key: MEDIAMTX_WEBRTC_BASE_URL
+        value: "http://localhost:8889"
+      - key: MEDIAMTX_HLS_BASE_URL
+        value: "http://localhost:8888"

@@ -15,6 +15,64 @@ Cloud routing, geospatial camera registry, and stream relay coordinator bridging
 3. **Idle Stream Reaper**:
    - Background loop checks passenger heartbeats every 5 seconds and issues `stop_stream` if a camera has no passenger queries/heartbeats for 30 seconds.
 
+---
+
+## Deploy to Render (Cloud Hosting)
+
+The repository includes a [render.yaml](file:///home/bimbok/shared/code/working_on/vigilo-geo-server/render.yaml) specification file for instant Render deployment.
+
+### Method A: Connect via Render Dashboard (Recommended)
+
+1. Log in to [Render Dashboard](https://dashboard.render.com).
+2. Click **New +** -> **Web Service**.
+3. Select your repository: `kodo-kaze/vigilo-geo-server`.
+4. Configure service settings:
+   - **Name**: `vigilo-geo-server`
+   - **Language / Runtime**: `Python 3`
+   - **Branch**: `main`
+   - **Region**: Any (e.g. `Oregon (US West)` or closest to your deployment)
+   - **Build Command**: `pip install -r requirements.txt`
+   - **Start Command**: `uvicorn main:app --host 0.0.0.0 --port $PORT`
+   - **Instance Type**: `Free` (or higher)
+5. Under **Advanced**:
+   - **Health Check Path**: `/health`
+   - **Auto-Deploy**: `Yes`
+6. Under **Environment Variables**:
+   - `EDGE_API_KEY`: `vigilo-dev-edge-key` (or your secret key shared with on-premise edge servers)
+   - `CORS_ORIGINS`: `*`
+   - `GEO_HYSTERESIS_METERS`: `15.0`
+   - `STREAM_IDLE_TIMEOUT_SECONDS`: `30.0`
+   - `REAPER_INTERVAL_SECONDS`: `5.0`
+   - `REDIS_URL`: *(Leave empty to run in-memory, or enter Redis connection URL if using Redis)*
+7. Click **Create Web Service**.
+
+Once deployed, Render provides your public URL:
+`https://<your-service-name>.onrender.com`
+
+---
+
+## Connecting Edge & Frontend to Render
+
+### 1. Point the On-Premise Edge Server (`vigilo-edge-api`)
+In your edge server environment or `.env`:
+```bash
+GEO_SERVER_WS_URL=wss://<your-service-name>.onrender.com/ws/edge
+EDGE_API_KEY=vigilo-dev-edge-key
+```
+Restart the edge server:
+```bash
+./start.sh
+```
+The edge server will establish an outbound TLS WebSocket link `[Connected to Geo Server]` with zero inbound port forwarding required!
+
+### 2. Point the Passenger Frontend (`vigilo-user-interface`)
+In `vigilo-user-interface/.env.local`:
+```bash
+GEO_SERVER_URL=https://<your-service-name>.onrender.com
+```
+
+---
+
 ## Quick Start (Local Development)
 
 ```bash
@@ -22,18 +80,12 @@ python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 
-python main.py --host 0.0.0.0 --port 8001
+./start.sh
+# Server starts on http://localhost:8001
 ```
 
-## Full Stack with MediaMTX & Redis (Docker Compose)
+## Running Tests
 
 ```bash
-docker compose up -d --build
+pytest tests/
 ```
-
-Services exposed:
-- `8001`: Geo Server HTTP & `WS /ws/edge`
-- `8554`: MediaMTX RTSP ingest (`{GEO_MEDIA_PUSH_URL}/{EDGE_NODE_ID}/{cam_id}`)
-- `8888`: MediaMTX Low-Latency HLS playback
-- `8889`: MediaMTX WebRTC / WHEP playback
-- `6379`: Redis geospatial index (`GEOADD`)
