@@ -1,4 +1,5 @@
 import os
+import secrets
 from typing import Set
 
 
@@ -22,6 +23,10 @@ MEDIAMTX_RTSP_BASE_URL = os.getenv("MEDIAMTX_RTSP_BASE_URL", "rtsp://localhost:8
 
 # Geospatial matching & stream lifecycle tuning
 GEO_HYSTERESIS_METERS = float(os.getenv("GEO_HYSTERESIS_METERS", "15.0"))
+GEO_DEFAULT_RADIUS_METERS = float(os.getenv("GEO_DEFAULT_RADIUS_METERS", "500.0"))
+GEO_MAX_RADIUS_METERS = float(os.getenv("GEO_MAX_RADIUS_METERS", "2000.0"))
+STREAM_TOKEN_SECRET = os.getenv("STREAM_TOKEN_SECRET", "").strip() or secrets.token_urlsafe(32)
+STREAM_TOKEN_TTL_SECONDS = int(os.getenv("STREAM_TOKEN_TTL_SECONDS", "120"))
 STREAM_IDLE_TIMEOUT_SECONDS = float(os.getenv("STREAM_IDLE_TIMEOUT_SECONDS", "30.0"))
 REAPER_INTERVAL_SECONDS = float(os.getenv("REAPER_INTERVAL_SECONDS", "5.0"))
 

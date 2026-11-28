@@ -19,6 +19,9 @@ class GeoServerTestCase(unittest.TestCase):
         self.app = create_app(
             redis_url="",
             hysteresis_meters=15.0,
+            default_radius_meters=500.0,
+            max_radius_meters=2000.0,
+            stream_token_secret="test-geo-secret",
             idle_timeout_seconds=0.3,
             reaper_interval_seconds=0.1,
         )
@@ -236,12 +239,114 @@ class GeoServerTestCase(unittest.TestCase):
                     "frame_base64": base64.b64encode(dummy_jpeg).decode("ascii"),
                 })
 
-                with client.stream("GET", "/api/cameras/cam-stream/stream") as resp:
+                # Unauthenticated / unlocated stream access must be rejected
+                unlocated = client.get("/api/cameras/cam-stream/stream")
+                self.assertEqual(unlocated.status_code, 403)
+
+                # Remote user (~100km north) must be rejected
+                remote = client.get(
+                    "/api/cameras/cam-stream/stream",
+                    params={"lat": 23.4675, "lon": 88.3705},
+                )
+                self.assertEqual(remote.status_code, 403)
+
+                # Nearby user gets a proximity-scoped stream URL with token
+                nearest = client.get(
+                    "/api/nearest-camera",
+                    params={"lat": 22.5675, "lon": 88.3705},
+                )
+                self.assertEqual(nearest.status_code, 200)
+                stream_url = nearest.json()["stream_url"]
+                self.assertIn("token=", stream_url)
+
+                with client.stream("GET", stream_url) as resp:
                     self.assertEqual(resp.status_code, 200)
                     self.assertIn("multipart/x-mixed-replace", resp.headers.get("content-type", ""))
                     for chunk in resp.iter_bytes():
                         self.assertIn(b"--frame", chunk)
                         break
+
+    def test_geofence_blocks_remote_users_100km_away(self):
+        with TestClient(self.app) as client:
+            with client.websocket_connect(
+                "/ws/edge",
+                headers={"Authorization": "Bearer vigilo-dev-edge-key"},
+            ) as ws:
+                ws.send_json({
+                    "type": "register_node",
+                    "edge_node_id": "place-x-hub",
+                    "station_name": "Place X",
+                    "cameras": [
+                        {
+                            "cam_id": "cam-x",
+                            "name": "Camera X",
+                            "zone": "Gate X",
+                            "lat": 22.5675,
+                            "lon": 88.3705,
+                            "is_public": True,
+                            "active": True,
+                        },
+                        {
+                            "cam_id": "cam-x2",
+                            "name": "Camera X2",
+                            "zone": "Gate X2",
+                            "lat": 22.5680,
+                            "lon": 88.3705,
+                            "is_public": True,
+                            "active": True,
+                        },
+                    ],
+                })
+                ws.receive_json()  # ack
+
+                # 1. /api/cameras without coordinates returns 0 cameras
+                no_loc = client.get("/api/cameras")
+                self.assertEqual(no_loc.status_code, 200)
+                self.assertEqual(no_loc.json()["count"], 0)
+                self.assertEqual(no_loc.json()["cameras"], [])
+
+                # 2. Place Y (~100km north: ~1.0 deg lat ~ 111km) sees 0 cameras and gets 404 on nearest-camera
+                y_lat, y_lon = 23.4675, 88.3705
+                remote_list = client.get("/api/cameras", params={"lat": y_lat, "lon": y_lon})
+                self.assertEqual(remote_list.status_code, 200)
+                self.assertEqual(remote_list.json()["count"], 0)
+
+                # Even if client tries passing a huge radius_m, server caps it to max_radius_meters (2000m)
+                bypass_list = client.get(
+                    "/api/cameras",
+                    params={"lat": y_lat, "lon": y_lon, "radius_m": 500000},
+                )
+                self.assertEqual(bypass_list.status_code, 200)
+                self.assertEqual(bypass_list.json()["count"], 0)
+
+                remote_nearest = client.get(
+                    "/api/nearest-camera",
+                    params={"lat": y_lat, "lon": y_lon, "radius_m": 500000},
+                )
+                self.assertEqual(remote_nearest.status_code, 404)
+                self.assertFalse(remote_nearest.json()["matched"])
+
+                # Heartbeat from 100km away is rejected
+                remote_hb = client.post(
+                    "/api/cameras/cam-x/heartbeat",
+                    params={"lat": y_lat, "lon": y_lon},
+                )
+                self.assertEqual(remote_hb.status_code, 403)
+
+                # 3. User near X (~55m away) sees nearby cameras and receives valid stream token
+                nearby_list = client.get("/api/cameras", params={"lat": 22.5679, "lon": 88.3705})
+                self.assertEqual(nearby_list.status_code, 200)
+                nearby_data = nearby_list.json()
+                self.assertEqual(nearby_data["count"], 2)
+                token_x = next(c["stream_token"] for c in nearby_data["cameras"] if c["cam_id"] == "cam-x")
+
+                # Token bound to cam-x cannot be used to stream cam-x2
+                cross_cam = client.get(f"/api/cameras/cam-x2/stream?token={token_x}")
+                self.assertEqual(cross_cam.status_code, 403)
+
+                # Heartbeat with valid token succeeds
+                ok_hb = client.post(f"/api/cameras/cam-x/heartbeat?token={token_x}")
+                self.assertEqual(ok_hb.status_code, 200)
 
 
 if __name__ == "__main__":

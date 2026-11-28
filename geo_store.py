@@ -9,7 +9,12 @@ try:
 except ImportError:
     aioredis = None  # type: ignore
 
-from config import GEO_HYSTERESIS_METERS, REDIS_URL
+from config import (
+    GEO_DEFAULT_RADIUS_METERS,
+    GEO_HYSTERESIS_METERS,
+    GEO_MAX_RADIUS_METERS,
+    REDIS_URL,
+)
 
 EARTH_RADIUS_M = 6_371_000.0
 REDIS_GEO_KEY = "vigilo:cameras:geo"
@@ -111,14 +116,24 @@ class GeoRegistryStore:
         self,
         redis_url: str = REDIS_URL,
         hysteresis_meters: float = GEO_HYSTERESIS_METERS,
+        default_radius_meters: float = GEO_DEFAULT_RADIUS_METERS,
+        max_radius_meters: float = GEO_MAX_RADIUS_METERS,
     ):
         self.redis_url = redis_url
         self.hysteresis_meters = float(hysteresis_meters)
+        self.default_radius_meters = float(default_radius_meters)
+        self.max_radius_meters = float(max_radius_meters)
         self._lock = asyncio.Lock()
         self._cameras: Dict[str, CameraRecord] = {}
         self._frames: Dict[str, Tuple[bytes, float]] = {}
         self._redis: Any = None
         self._redis_connected: bool = False
+
+    def resolve_search_radius(self, requested_radius_m: Optional[float] = None) -> float:
+        """Resolves the effective geofence search radius, capped by max_radius_meters."""
+        if requested_radius_m is None:
+            return min(self.default_radius_meters, self.max_radius_meters)
+        return max(1.0, min(float(requested_radius_m), self.max_radius_meters))
 
     async def init(self):
         """Connects to Redis if configured; otherwise runs cleanly in memory."""
@@ -337,10 +352,11 @@ class GeoRegistryStore:
         max_radius_m: Optional[float] = None,
     ) -> Optional[NearestMatchResult]:
         """
-        Finds the closest active & public camera to (lat, lon).
+        Finds the closest active & public camera to (lat, lon) within the enforced geofence radius.
         Applies a geo-hysteresis buffer (default 15m) if `current_cam_id` is still eligible
         and within `best_distance + hysteresis_meters`.
         """
+        effective_radius_m = self.resolve_search_radius(max_radius_m)
         async with self._lock:
             eligible: List[Tuple[CameraRecord, float]] = []
             for rec in self._cameras.values():
@@ -348,7 +364,7 @@ class GeoRegistryStore:
                     continue
                 assert rec.lat is not None and rec.lon is not None
                 dist = haversine_meters(lat, lon, rec.lat, rec.lon)
-                if max_radius_m is not None and dist > max_radius_m:
+                if dist > effective_radius_m:
                     continue
                 eligible.append((rec, dist))
 
@@ -450,6 +466,52 @@ class GeoRegistryStore:
             for rec in self._cameras.values():
                 if rec.cam_id == cam_id or rec.store_key == cam_id:
                     return rec
+            return None
+
+    async def list_nearby_cameras(
+        self,
+        lat: float,
+        lon: float,
+        max_radius_m: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        """Returns active public cameras within the geofence radius, sorted closest first."""
+        effective_radius_m = self.resolve_search_radius(max_radius_m)
+        async with self._lock:
+            nearby: List[Tuple[CameraRecord, float]] = []
+            for rec in self._cameras.values():
+                if not rec.is_eligible_for_public():
+                    continue
+                assert rec.lat is not None and rec.lon is not None
+                dist = haversine_meters(lat, lon, rec.lat, rec.lon)
+                if dist <= effective_radius_m:
+                    nearby.append((rec, dist))
+
+            nearby.sort(key=lambda item: item[1])
+            results: List[Dict[str, Any]] = []
+            for rec, dist in nearby:
+                data = rec.to_public_dict()
+                data["distance_meters"] = round(dist, 2)
+                results.append(data)
+            return results
+
+    async def is_camera_within_radius(
+        self,
+        cam_id: str,
+        lat: float,
+        lon: float,
+        max_radius_m: Optional[float] = None,
+    ) -> Optional[CameraRecord]:
+        """Returns the CameraRecord if it is eligible for public access and within radius of (lat, lon)."""
+        effective_radius_m = self.resolve_search_radius(max_radius_m)
+        async with self._lock:
+            for rec in self._cameras.values():
+                if rec.cam_id == cam_id or rec.store_key == cam_id:
+                    if not rec.is_eligible_for_public():
+                        return None
+                    assert rec.lat is not None and rec.lon is not None
+                    if haversine_meters(lat, lon, rec.lat, rec.lon) <= effective_radius_m:
+                        return rec
+                    return None
             return None
 
     async def list_public_cameras(self) -> List[Dict[str, Any]]:

@@ -2,8 +2,12 @@ import argparse
 import asyncio
 import base64
 from contextlib import asynccontextmanager
+import hashlib
+import hmac
 import json
+import time
 from typing import Any, Dict, Optional
+from urllib.parse import quote
 
 from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect, Response, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,7 +17,9 @@ import uvicorn
 from config import (
     CORS_ORIGINS,
     EDGE_API_KEYS,
+    GEO_DEFAULT_RADIUS_METERS,
     GEO_HYSTERESIS_METERS,
+    GEO_MAX_RADIUS_METERS,
     HOST,
     MEDIAMTX_HLS_BASE_URL,
     MEDIAMTX_WEBRTC_BASE_URL,
@@ -21,6 +27,8 @@ from config import (
     REAPER_INTERVAL_SECONDS,
     REDIS_URL,
     STREAM_IDLE_TIMEOUT_SECONDS,
+    STREAM_TOKEN_SECRET,
+    STREAM_TOKEN_TTL_SECONDS,
 )
 from connection_manager import EdgeConnectionManager
 from geo_store import GeoRegistryStore
@@ -31,10 +39,19 @@ def create_app(
     *,
     redis_url: str = REDIS_URL,
     hysteresis_meters: float = GEO_HYSTERESIS_METERS,
+    default_radius_meters: float = GEO_DEFAULT_RADIUS_METERS,
+    max_radius_meters: float = GEO_MAX_RADIUS_METERS,
+    stream_token_secret: str = STREAM_TOKEN_SECRET,
+    stream_token_ttl_seconds: int = STREAM_TOKEN_TTL_SECONDS,
     idle_timeout_seconds: float = STREAM_IDLE_TIMEOUT_SECONDS,
     reaper_interval_seconds: float = REAPER_INTERVAL_SECONDS,
 ) -> FastAPI:
-    store = GeoRegistryStore(redis_url=redis_url, hysteresis_meters=hysteresis_meters)
+    store = GeoRegistryStore(
+        redis_url=redis_url,
+        hysteresis_meters=hysteresis_meters,
+        default_radius_meters=default_radius_meters,
+        max_radius_meters=max_radius_meters,
+    )
     conn_manager = EdgeConnectionManager()
     reaper_stop_event = asyncio.Event()
 
@@ -86,12 +103,76 @@ def create_app(
         token_param = websocket.query_params.get("token")
         return token_param.strip() if token_param else None
 
-    def _build_playback_urls(edge_node_id: str, cam_id: str) -> Dict[str, str]:
+    def _issue_stream_token(cam_id: str) -> str:
+        """Creates a short-lived HMAC-signed token bound to a geofence-verified camera ID."""
+        exp = int(time.time()) + max(10, int(stream_token_ttl_seconds))
+        payload = f"{cam_id}:{exp}"
+        sig = hmac.new(
+            stream_token_secret.encode("utf-8"),
+            payload.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        raw = f"{payload}:{sig}".encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii")
+
+    def _verify_stream_token(token: Optional[str], expected_cam_id: str) -> bool:
+        if not token:
+            return False
+        try:
+            decoded = base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
+            cam_id, exp_str, sig = decoded.rsplit(":", 2)
+            if cam_id != expected_cam_id:
+                return False
+            if int(exp_str) < int(time.time()):
+                return False
+            payload = f"{cam_id}:{exp_str}"
+            expected_sig = hmac.new(
+                stream_token_secret.encode("utf-8"),
+                payload.encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            return hmac.compare_digest(sig, expected_sig)
+        except Exception:
+            return False
+
+    async def _authorize_proximity(
+        cam_id: str,
+        lat: Optional[float],
+        lon: Optional[float],
+        radius_m: Optional[float],
+        token: Optional[str],
+    ):
+        """
+        Ensures the requester either holds a valid proximity-issued stream token
+        or supplies (lat, lon) coordinates within the camera's geofence radius.
+        """
+        if _verify_stream_token(token, cam_id):
+            rec = await store.find_camera_by_id(cam_id)
+            if rec is not None and rec.is_eligible_for_public():
+                return rec
+            return None
+
+        if lat is not None and lon is not None:
+            return await store.is_camera_within_radius(
+                cam_id=cam_id,
+                lat=lat,
+                lon=lon,
+                max_radius_m=radius_m,
+            )
+
+        return None
+
+    def _build_playback_urls(
+        edge_node_id: str,
+        cam_id: str,
+        token: Optional[str] = None,
+    ) -> Dict[str, str]:
         stream_path = f"{edge_node_id}/{cam_id}"
+        token_suffix = f"?token={quote(token, safe='')}" if token else ""
         return {
             "stream_path": stream_path,
-            "stream_url": f"/api/cameras/{cam_id}/stream",
-            "mjpeg_url": f"/api/cameras/{cam_id}/stream",
+            "stream_url": f"/api/cameras/{cam_id}/stream{token_suffix}",
+            "mjpeg_url": f"/api/cameras/{cam_id}/stream{token_suffix}",
             "webrtc_whep_url": f"{MEDIAMTX_WEBRTC_BASE_URL}/{stream_path}/whep",
             "webrtc_player_url": f"{MEDIAMTX_WEBRTC_BASE_URL}/{stream_path}",
             "hls_url": f"{MEDIAMTX_HLS_BASE_URL}/{stream_path}/index.m3u8",
@@ -135,37 +216,59 @@ def create_app(
         }
 
     @app_instance.get("/api/cameras")
-    async def list_cameras():
-        """Returns all cameras registered across active on-premise Edge nodes."""
-        cameras = await store.list_all_cameras()
+    async def list_cameras(
+        lat: Optional[float] = Query(None, ge=-90.0, le=90.0, description="Passenger WGS84 latitude"),
+        lon: Optional[float] = Query(None, ge=-180.0, le=180.0, description="Passenger WGS84 longitude"),
+        radius_m: Optional[float] = Query(None, gt=0.0, description="Max search radius in meters (server-capped)"),
+    ):
+        """
+        Returns active public cameras within the passenger's geofence radius.
+        Requires lat/lon coordinates; unlocated requests receive an empty list.
+        """
+        if lat is None or lon is None:
+            return {
+                "count": 0,
+                "cameras": [],
+                "detail": "Passenger lat and lon coordinates are required to discover nearby cameras",
+            }
+
+        effective_radius = store.resolve_search_radius(radius_m)
+        cameras = await store.list_nearby_cameras(lat=lat, lon=lon, max_radius_m=effective_radius)
         for cam in cameras:
-            cam["playback"] = _build_playback_urls(cam["edge_node_id"], cam["cam_id"])
-        return {"count": len(cameras), "cameras": cameras}
+            token = _issue_stream_token(cam["cam_id"])
+            playback = _build_playback_urls(cam["edge_node_id"], cam["cam_id"], token=token)
+            cam["stream_token"] = token
+            cam["stream_url"] = playback["stream_url"]
+            cam["mjpeg_url"] = playback["mjpeg_url"]
+            cam["playback"] = playback
+        return {"count": len(cameras), "radius_meters": effective_radius, "cameras": cameras}
 
     @app_instance.get("/api/nearest-camera")
     async def get_nearest_camera(
         lat: float = Query(..., ge=-90.0, le=90.0, description="Passenger WGS84 latitude"),
         lon: float = Query(..., ge=-180.0, le=180.0, description="Passenger WGS84 longitude"),
         current_cam_id: Optional[str] = Query(None, description="Currently viewed camera ID for 15m hysteresis"),
-        radius_m: Optional[float] = Query(None, gt=0.0, description="Optional max search radius in meters"),
+        radius_m: Optional[float] = Query(None, gt=0.0, description="Max search radius in meters (server-capped)"),
     ):
         """
         Matches incoming passenger GPS coordinates to the nearest active public camera
-        (with 15m geo-hysteresis), triggers outbound Edge-to-MediaMTX streaming if idle,
-        and returns live crowd telemetry + WebRTC/LL-HLS playback URLs.
+        within the geofence radius (with 15m geo-hysteresis), triggers outbound Edge
+        streaming if idle, and returns live crowd telemetry + proximity-scoped playback URLs.
         """
+        effective_radius = store.resolve_search_radius(radius_m)
         match = await store.find_nearest_camera(
             lat=lat,
             lon=lon,
             current_cam_id=current_cam_id,
-            max_radius_m=radius_m,
+            max_radius_m=effective_radius,
         )
         if match is None:
             return JSONResponse(
                 status_code=404,
                 content={
                     "matched": False,
-                    "detail": "No active public cameras available near your coordinates",
+                    "radius_meters": effective_radius,
+                    "detail": f"No active public cameras available within {int(effective_radius)}m of your coordinates",
                 },
             )
 
@@ -174,10 +277,12 @@ def create_app(
         if should_emit_start:
             await conn_manager.send_command(cam.edge_node_id, "start_stream", cam.cam_id)
 
-        playback = _build_playback_urls(cam.edge_node_id, cam.cam_id)
+        token = _issue_stream_token(cam.cam_id)
+        playback = _build_playback_urls(cam.edge_node_id, cam.cam_id, token=token)
         return {
             "matched": True,
             "distance_meters": match.distance_meters,
+            "radius_meters": effective_radius,
             "hysteresis_retained": match.hysteresis_retained,
             "cam_id": cam.cam_id,
             "edge_node_id": cam.edge_node_id,
@@ -197,13 +302,29 @@ def create_app(
             "dense_clusters_count": cam.dense_clusters_count,
             "gatherings_count": cam.gatherings_count,
             "updated_at": cam.updated_at,
+            "stream_token": token,
             **playback,
             "playback": playback,
         }
 
     @app_instance.post("/api/cameras/{cam_id}/heartbeat")
-    async def passenger_heartbeat(cam_id: str):
-        """Refreshes the 30s idle stream reaper heartbeat for an actively watched camera."""
+    async def passenger_heartbeat(
+        cam_id: str,
+        lat: Optional[float] = Query(None, ge=-90.0, le=90.0),
+        lon: Optional[float] = Query(None, ge=-180.0, le=180.0),
+        radius_m: Optional[float] = Query(None, gt=0.0),
+        token: Optional[str] = Query(None),
+    ):
+        """Refreshes the 30s idle stream reaper heartbeat for a proximity-verified camera."""
+        authorized = await _authorize_proximity(cam_id, lat, lon, radius_m, token)
+        if authorized is None:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "status": "forbidden",
+                    "detail": "Camera is outside your proximity geofence or stream token is missing/expired",
+                },
+            )
         rec = await store.touch_heartbeat(cam_id)
         if rec is None:
             return JSONResponse(
@@ -213,21 +334,39 @@ def create_app(
         return {"status": "ok", "cam_id": rec.cam_id, "edge_node_id": rec.edge_node_id}
 
     @app_instance.get("/api/cameras/{cam_id}/stream")
-    async def get_camera_stream(cam_id: str, request: Request):
+    async def get_camera_stream(
+        cam_id: str,
+        request: Request,
+        lat: Optional[float] = Query(None, ge=-90.0, le=90.0),
+        lon: Optional[float] = Query(None, ge=-180.0, le=180.0),
+        radius_m: Optional[float] = Query(None, gt=0.0),
+        token: Optional[str] = Query(None),
+    ):
         """
         Relays live annotated MJPEG frames pushed from on-premise Edge Server
-        over the reverse WebSocket tunnel. Zero inbound port opening or tunnels required.
+        over the reverse WebSocket tunnel. Access is gated by proximity geofence
+        or a short-lived stream token issued by /api/nearest-camera.
         """
-        rec = await store.find_camera_by_id(cam_id)
-        if rec is not None:
-            should_emit_start = await store.mark_stream_requested(rec.edge_node_id, rec.cam_id)
-            if should_emit_start:
-                await conn_manager.send_command(rec.edge_node_id, "start_stream", rec.cam_id)
+        rec = await _authorize_proximity(cam_id, lat, lon, radius_m, token)
+        if rec is None:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": "Access denied: camera is outside your proximity geofence or stream token is invalid/expired"
+                },
+            )
+
+        should_emit_start = await store.mark_stream_requested(rec.edge_node_id, rec.cam_id)
+        if should_emit_start:
+            await conn_manager.send_command(rec.edge_node_id, "start_stream", rec.cam_id)
 
         async def frame_generator():
             try:
                 while True:
                     if await request.is_disconnected():
+                        break
+                    current = await store.find_camera_by_id(cam_id)
+                    if current is None or not current.is_eligible_for_public():
                         break
                     frame_bytes = await store.get_camera_frame(cam_id)
                     if frame_bytes is None:
