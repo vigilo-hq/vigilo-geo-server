@@ -143,22 +143,31 @@ def create_app(
         token: Optional[str],
     ):
         """
-        Ensures the requester either holds a valid proximity-issued stream token
-        or supplies (lat, lon) coordinates within the camera's geofence radius.
+        Ensures the requester is physically within the camera's geofence radius.
+        If coordinates are supplied, they are strictly checked against the camera location.
+        If out of range (e.g. 100km away), access is immediately denied regardless of token.
         """
-        if _verify_stream_token(token, cam_id):
-            rec = await store.find_camera_by_id(cam_id)
-            if rec is not None and rec.is_eligible_for_public():
-                return rec
-            return None
-
+        # 1. If coordinates are provided, strictly enforce geofence distance
         if lat is not None and lon is not None:
-            return await store.is_camera_within_radius(
+            rec = await store.is_camera_within_radius(
                 cam_id=cam_id,
                 lat=lat,
                 lon=lon,
                 max_radius_m=radius_m,
             )
+            if rec is None:
+                return None
+            # If a token was also passed, ensure it is not tampered
+            if token and not _verify_stream_token(token, cam_id):
+                return None
+            return rec
+
+        # 2. If coordinates are omitted, require a valid, non-expired proximity-issued token
+        if token and _verify_stream_token(token, cam_id):
+            rec = await store.find_camera_by_id(cam_id)
+            if rec is not None and rec.is_eligible_for_public():
+                return rec
+            return None
 
         return None
 
