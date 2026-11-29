@@ -1,91 +1,44 @@
-# Vigilo Cloud Geo Server (`vigilo-geo-server`)
+<div align="center">
 
-Cloud routing, geospatial camera registry, and stream relay coordinator bridging on-premise **Vigilo Edge Servers** (`vigilo-edge-api`) with the public **Next.js User Frontend** (`vigilo-user-interface`).
+# Vigilo Cloud Geo Server
 
-## Architecture
+### Geospatial Camera Registry and Proximity Stream Coordinator
 
-1. **Reverse Outbound WebSocket (`WS /ws/edge`)**:
-   - On-premise Edge Servers inside station LANs initiate outbound `ws://` / `wss://` connections authenticated via `Authorization: Bearer <EDGE_API_KEY>`.
-   - Pushes initial `register_node`, 1Hz `telemetry_batch`, and immediate `camera_updated` / `camera_removed` events.
-   - Receives `{"action": "start_stream" | "stop_stream", "cam_id": "..."}` commands over the same socket.
-2. **Geospatial Nearest-Camera API (`GET /api/nearest-camera`)**:
-   - Filters strictly to `active == True` and `is_public == True` cameras.
-   - Applies a **15-meter geo-hysteresis buffer** around `current_cam_id` to prevent rapid feed switching while walking.
-   - Triggers `start_stream` on demand and returns live crowd surge status plus MediaMTX **WebRTC (WHEP)** and **LL-HLS** playback URLs.
-3. **Idle Stream Reaper**:
-   - Background loop checks passenger heartbeats every 5 seconds and issues `stop_stream` if a camera has no passenger queries/heartbeats for 30 seconds.
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
+[![Redis](https://img.shields.io/badge/Redis-Geospatial%20Store-DC382D?style=flat-square&logo=redis&logoColor=white)](https://redis.io)
+[![WebSockets](https://img.shields.io/badge/WebSockets-Reverse%20Tunnel-010101?style=flat-square)](https://websockets.readthedocs.io)
+[![MediaMTX](https://img.shields.io/badge/MediaMTX-Stream%20Relay-384252?style=flat-square)](https://github.com/bluenviron/mediamtx)
 
----
+<br/>
 
-## Deploy to Render (Cloud Hosting)
+<p align="center">
+<b>vigilo-geo-server</b> is the central cloud coordinator bridging on-premises Edge nodes with client web and mobile applications. It maintains a real-time geospatial index of all active cameras, matches passenger GPS coordinates to the closest camera within a strict 500-meter geofence, and manages on-demand live video distribution via short-lived HMAC stream tokens.
+</p>
 
-The repository includes a [render.yaml](file:///home/bimbok/shared/code/working_on/vigilo-geo-server/render.yaml) specification file for instant Render deployment.
+<br/>
 
-### Method A: Connect via Render Dashboard (Recommended)
+### Key Capabilities
 
-1. Log in to [Render Dashboard](https://dashboard.render.com).
-2. Click **New +** -> **Web Service**.
-3. Select your repository: `kodo-kaze/vigilo-geo-server`.
-4. Configure service settings:
-   - **Name**: `vigilo-geo-server`
-   - **Language / Runtime**: `Python 3`
-   - **Branch**: `main`
-   - **Region**: Any (e.g. `Oregon (US West)` or closest to your deployment)
-   - **Build Command**: `pip install -r requirements.txt`
-   - **Start Command**: `uvicorn main:app --host 0.0.0.0 --port $PORT`
-   - **Instance Type**: `Free` (or higher)
-5. Under **Advanced**:
-   - **Health Check Path**: `/health`
-   - **Auto-Deploy**: `Yes`
-6. Under **Environment Variables**:
-   - `EDGE_API_KEY`: `vigilo-dev-edge-key` (or your secret key shared with on-premise edge servers)
-   - `CORS_ORIGINS`: `*`
-   - `GEO_HYSTERESIS_METERS`: `15.0`
-   - `STREAM_IDLE_TIMEOUT_SECONDS`: `30.0`
-   - `REAPER_INTERVAL_SECONDS`: `5.0`
-   - `REDIS_URL`: *(Leave empty to run in-memory, or enter Redis connection URL if using Redis)*
-7. Click **Create Web Service**.
+Proximity Geofencing: Restricts camera access strictly to users within 500 meters.<br/>
+Reverse WebSocket Ingestion: Authenticates edge nodes and coordinates video relays.<br/>
+Nearest-Camera Auto-Routing: Matches WGS84 coordinates with 15m hysteresis buffer.<br/>
+Token-Gated Playback: Issues short-lived HMAC tokens to prevent unauthorized viewing.<br/>
+Automated Stream Reaper: Terminates idle video streams when no heartbeats are received.
 
-Once deployed, Render provides your public URL:
-`https://<your-service-name>.onrender.com`
+<br/>
 
----
-
-## Connecting Edge & Frontend to Render
-
-### 1. Point the On-Premise Edge Server (`vigilo-edge-api`)
-In your edge server environment or `.env`:
-```bash
-GEO_SERVER_WS_URL=wss://<your-service-name>.onrender.com/ws/edge
-EDGE_API_KEY=vigilo-dev-edge-key
-```
-Restart the edge server:
-```bash
-./start.sh
-```
-The edge server will establish an outbound TLS WebSocket link `[Connected to Geo Server]` with zero inbound port forwarding required!
-
-### 2. Point the Passenger Frontend (`vigilo-user-interface`)
-In `vigilo-user-interface/.env.local`:
-```bash
-GEO_SERVER_URL=https://<your-service-name>.onrender.com
-```
-
----
-
-## Quick Start (Local Development)
+### Quick Start
 
 ```bash
-python3 -m venv venv
-source venv/bin/activate
+# Install dependencies
 pip install -r requirements.txt
 
-./start.sh
-# Server starts on http://localhost:8001
+# Start geo server
+uvicorn main:app --host 0.0.0.0 --port 8001
 ```
 
-## Running Tests
+<br/>
 
-```bash
-pytest tests/
-```
+Part of the **[Vigilo](https://github.com/vigilo-hq)** ecosystem.
+
+</div>
